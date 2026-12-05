@@ -1,4 +1,5 @@
 import { createServer } from 'node:http'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import {
@@ -13,10 +14,11 @@ import { createHerdrSessions } from '../modules/agents/herdr-sessions.ts'
 import { createProcessSessions } from '../modules/agents/process-sessions.ts'
 import { loadConfig } from '../modules/config/load-config.ts'
 import { Colony } from '../modules/indexing/colony.ts'
-import { log } from '../modules/logging/log.ts'
+import { log, logError } from '../modules/logging/log.ts'
 import { createApi } from './api.ts'
 import { isLoopbackHost } from './host.ts'
 import { createStaticHandler, type Handler } from './static.ts'
+import { writeUrlFile } from './url-file.ts'
 
 const HOST = '127.0.0.1'
 
@@ -75,9 +77,19 @@ server.on('upgrade', (req, socket, head) => {
 
 // Loopback only: the page shows local source code and agent terminals.
 // The token sits in the URL fragment, which browsers never send to the server.
+// The URL also goes to a file only the user can read, for local tools such as
+// a Herdr web view mod. A failed write leaves the app running.
 server.listen(config.port, HOST, () => {
+  const url = `http://${HOST}:${config.port}/#token=${dock.token}`
+  const urlFile = join(config.cacheDir, 'url')
+  try {
+    writeUrlFile(urlFile, url)
+  } catch (error) {
+    logError('Could not write the URL file', { path: urlFile, error })
+  }
   log('Code Colony is running', {
-    url: `http://${HOST}:${config.port}/#token=${dock.token}`,
+    url,
+    urlFile,
     mode: dev ? 'dev' : 'built',
     herdr: dockOptions.enabled ? 'on' : 'off',
     config: config.source,
