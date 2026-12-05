@@ -33,7 +33,8 @@ or {
         "language-adapter.ts",
         "registry.ts",
         "parse.ts",
-        "lsp.ts"
+        "lsp.ts",
+        "package-manifest.ts"
       }
     },
     and { $module <: "search", $file <: "search-index.ts" },

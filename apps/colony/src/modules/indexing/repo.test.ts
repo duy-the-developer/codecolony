@@ -67,4 +67,22 @@ describe('indexRepo', () => {
     await indexRepo(root, moved, new FactCache(fresh, 'test'), undefined, restart.parse)
     expect(restart.paths).toEqual(['a.ts'])
   })
+
+  it('keeps the manifest of a package.json apart from a copy of its bytes', async () => {
+    const manifest = '{"name":"@acme/ui","main":"src/index.ts"}\n'
+    const root = makeRepo({ 'packages/ui/package.json': manifest, 'fixtures/copy.json': manifest })
+    const head = git(root, 'rev-parse', 'HEAD')
+    const cacheDir = makeTempDir()
+    const manifestOf = async (cache: FactCache) => {
+      const { index } = await indexRepo(root, head, cache)
+      return Object.fromEntries(index.files.map((file) => [file.path, file.facts.manifest]))
+    }
+    const expected = {
+      'packages/ui/package.json': { name: '@acme/ui', main: 'src/index.ts' },
+      'fixtures/copy.json': undefined,
+    }
+    expect(await manifestOf(new FactCache(cacheDir, 'test'))).toEqual(expected)
+    // And again from the cache, which both blobs share a hash in.
+    expect(await manifestOf(new FactCache(cacheDir, 'test'))).toEqual(expected)
+  })
 })

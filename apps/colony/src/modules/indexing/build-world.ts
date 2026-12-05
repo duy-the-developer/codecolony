@@ -1,4 +1,5 @@
 import { posix } from 'node:path'
+import type { WorkspacePackage } from '../language/language-adapter.ts'
 import { findAdapter } from '../language/registry.ts'
 import { type Edge, qualifiedName, type TransportFact } from '../world/facts.ts'
 import { WORLD_ID, type WorldNode } from '../world/world-types.ts'
@@ -230,6 +231,7 @@ function addRepo(repo: RepoIndex, repoNode: WorldNode, nodes: WorldNode[], edges
 }
 
 function addCodeEdges(repo: RepoIndex, id: string, paths: Set<string>, edges: Edge[]): void {
+  const workspace = buildWorkspacePackages(repo)
   const topLevel = new Map<string, Set<string>>()
   for (const file of repo.files) {
     topLevel.set(
@@ -246,7 +248,7 @@ function addCodeEdges(repo: RepoIndex, id: string, paths: Set<string>, edges: Ed
     // that file is.
     const imported = new Map<string, Edge>()
     for (const fact of file.facts.imports) {
-      const target = adapter?.resolveImport(fact.specifier, file.path, paths)
+      const target = adapter?.resolveImport(fact.specifier, file.path, paths, workspace)
       if (!target) continue
       for (const name of fact.names) bound.set(name, target)
       const known = imported.get(target)
@@ -289,6 +291,25 @@ function addCodeEdges(repo: RepoIndex, id: string, paths: Set<string>, edges: Ed
       })
     }
   }
+}
+
+// The repository's own packages by the name their package.json gives them. A
+// name two manifests claim (a copied template, a test fixture) is left out,
+// since an import of it could mean either.
+function buildWorkspacePackages(repo: RepoIndex): Map<string, WorkspacePackage> {
+  const packages = new Map<string, WorkspacePackage>()
+  const claimed = new Set<string>()
+  for (const file of repo.files) {
+    const manifest = file.facts.manifest
+    if (!manifest?.name) continue
+    if (claimed.has(manifest.name)) {
+      packages.delete(manifest.name)
+      continue
+    }
+    claimed.add(manifest.name)
+    packages.set(manifest.name, { dir: posix.dirname(file.path), manifest })
+  }
+  return packages
 }
 
 // Containers carry the total lines and complexity of what they hold.

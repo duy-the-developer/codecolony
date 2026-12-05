@@ -1,3 +1,4 @@
+import { isPackageManifest, parsePackageManifest } from '../language/package-manifest.ts'
 import { parseFile, textFacts } from '../language/parse.ts'
 import { findAdapter, TRANSPORT_DETECTORS } from '../language/registry.ts'
 import type { FileFacts } from '../world/facts.ts'
@@ -7,6 +8,7 @@ import type { FileFacts } from '../world/facts.ts'
 // facts. Never throws: a file no grammar can read still gets its size.
 
 export async function parseFacts(path: string, bytes: Uint8Array): Promise<FileFacts> {
+  if (isPackageManifest(path)) return buildManifestFacts(bytes)
   const adapter = findAdapter(path)
   if (!adapter || isBinary(bytes)) return buildTextFacts(bytes)
   const source = decode(bytes)
@@ -22,6 +24,15 @@ export async function parseFacts(path: string, bytes: Uint8Array): Promise<FileF
 export function buildTextFacts(bytes: Uint8Array): FileFacts {
   if (isBinary(bytes)) return { ...textFacts(''), language: 'binary' }
   return textFacts(decode(bytes))
+}
+
+// A package.json's size, plus its manifest when it is a JSON object.
+function buildManifestFacts(bytes: Uint8Array): FileFacts {
+  const facts = buildTextFacts(bytes)
+  if (facts.language === 'binary') return facts
+  const manifest = parsePackageManifest(decode(bytes))
+  if (manifest) facts.manifest = manifest
+  return facts
 }
 
 function decode(bytes: Uint8Array): string {

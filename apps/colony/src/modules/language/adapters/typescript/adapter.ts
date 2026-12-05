@@ -2,7 +2,7 @@ import { createRequire } from 'node:module'
 import { extname, posix } from 'node:path'
 import type { Node } from 'web-tree-sitter'
 import type { SymbolKind } from '../../../world/facts.ts'
-import type { LanguageAdapter } from '../../language-adapter.ts'
+import type { LanguageAdapter, WorkspacePackage } from '../../language-adapter.ts'
 import { resolveLspMemoryBudget } from '../../lsp.ts'
 
 // TypeScript and JavaScript: tree-sitter-typescript for the parser side,
@@ -82,19 +82,118 @@ function isExported(declaration: Node): boolean {
   return holder?.parent?.type === 'export_statement'
 }
 
+// A relative specifier names a file next to the importer; any other names a
+// package, which resolves only when it is one of the repository's own
+// (`workspace`), through its package.json.
 export function resolveImport(
   specifier: string,
   fromPath: string,
   files: ReadonlySet<string>,
+  workspace?: ReadonlyMap<string, WorkspacePackage>,
 ): string | undefined {
-  if (!specifier.startsWith('./') && !specifier.startsWith('../')) return undefined
-  const base = posix.normalize(posix.join(posix.dirname(fromPath), specifier))
+  if (specifier.startsWith('./') || specifier.startsWith('../')) {
+    return findSourceFile(posix.normalize(posix.join(posix.dirname(fromPath), specifier)), files)
+  }
+  return workspace ? resolvePackageImport(specifier, files, workspace) : undefined
+}
+
+// The file a path names as TypeScript finds it: as written, as the .ts
+// source of a .js name, with a source extension, or as a folder's index.
+function findSourceFile(base: string, files: ReadonlySet<string>): string | undefined {
   const candidates = [base]
   const ext = extname(base)
   for (const swap of JS_TO_TS[ext] ?? []) candidates.push(base.slice(0, -ext.length) + swap)
   for (const source of SOURCE_EXTENSIONS) candidates.push(base + source)
   for (const source of SOURCE_EXTENSIONS) candidates.push(`${base}/index${source}`)
   return candidates.find((candidate) => files.has(candidate))
+}
+
+// `@scope/pkg`, `pkg`, or either followed by a subpath. With "exports", only
+// the subpaths it lists resolve, as in Node; without, the subpath is a path
+// inside the package folder and the bare name is its entry point.
+function resolvePackageImport(
+  specifier: string,
+  files: ReadonlySet<string>,
+  workspace: ReadonlyMap<string, WorkspacePackage>,
+): string | undefined {
+  const segments = specifier.split('/')
+  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
+    return undefined
+  }
+  const nameLength = specifier.startsWith('@') ? 2 : 1
+  if (segments.length < nameLength) return undefined
+  const pkg = workspace.get(segments.slice(0, nameLength).join('/'))
+  if (!pkg) return undefined
+  const subpath = segments.slice(nameLength).join('/')
+  const { manifest } = pkg
+  let targets: string[]
+  if (manifest.exports !== undefined) {
+    targets = listExportTargets(manifest.exports, subpath ? `./${subpath}` : '.')
+  } else if (subpath) {
+    targets = [subpath]
+  } else {
+    targets = [manifest.module, manifest.main, manifest.types, 'index', 'src/index'].filter(
+      (target): target is string => target !== undefined,
+    )
+  }
+  for (const target of targets) {
+    const found = findSourceFile(posix.join(pkg.dir, target), files)
+    if (found) return found
+  }
+  return undefined
+}
+
+// The targets "exports" maps a subpath ("." or "./x") to, best first, as
+// Node's PACKAGE_EXPORTS_RESOLVE picks them: an exact key, else the "*"
+// pattern with the longest prefix, its match put in for every "*" of the
+// target. Conditions are not chosen but all tried in written order, "types"
+// last, so a map lands on code before declarations; the caller takes the
+// first target that is an indexed file, so one into an unindexed dist/
+// falls through. A null target blocks the subpath.
+function listExportTargets(exports: unknown, key: string): string[] {
+  const subpaths =
+    isJsonObject(exports) && Object.keys(exports).some((name) => name.startsWith('.'))
+      ? exports
+      : { '.': exports }
+  if (!key.includes('*') && Object.hasOwn(subpaths, key)) {
+    return listConditionTargets(subpaths[key])
+  }
+  let best: { pattern: string; match: string } | undefined
+  for (const pattern of Object.keys(subpaths)) {
+    const star = pattern.indexOf('*')
+    if (star < 0 || pattern.indexOf('*', star + 1) >= 0) continue
+    const prefix = pattern.slice(0, star)
+    const suffix = pattern.slice(star + 1)
+    if (key.length < pattern.length || !key.startsWith(prefix) || !key.endsWith(suffix)) continue
+    if (best && !isBetterPattern(pattern, best.pattern)) continue
+    best = { pattern, match: key.slice(prefix.length, key.length - suffix.length) }
+  }
+  if (!best) return []
+  const { pattern, match } = best
+  return listConditionTargets(subpaths[pattern]).map((target) => target.replaceAll('*', match))
+}
+
+// Node's PATTERN_KEY_COMPARE: the longer part before "*" wins, then the
+// longer pattern.
+function isBetterPattern(pattern: string, than: string): boolean {
+  const star = pattern.indexOf('*')
+  const thanStar = than.indexOf('*')
+  return star !== thanStar ? star > thanStar : pattern.length > than.length
+}
+
+// Every package-relative path a target names: a string, an array of
+// fallbacks, or an object of conditions. Only "./" paths are package files.
+function listConditionTargets(target: unknown): string[] {
+  if (typeof target === 'string') return target.startsWith('./') ? [target] : []
+  if (Array.isArray(target)) return target.flatMap(listConditionTargets)
+  if (!isJsonObject(target)) return []
+  const conditions = Object.keys(target).filter((condition) => condition !== 'types')
+  if (Object.hasOwn(target, 'types')) conditions.push('types')
+  return conditions.flatMap((condition) => listConditionTargets(target[condition]))
+}
+
+function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 export const typescriptAdapter: LanguageAdapter = {

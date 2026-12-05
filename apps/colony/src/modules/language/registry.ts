@@ -3,6 +3,7 @@ import { pythonAdapter } from './adapters/python/adapter.ts'
 import { typescriptAdapter } from './adapters/typescript/adapter.ts'
 import { typescriptHttpDetector } from './adapters/typescript/http-detector.ts'
 import type { LanguageAdapter, TransportDetector } from './language-adapter.ts'
+import { PACKAGE_MANIFEST_READER } from './package-manifest.ts'
 
 // The registry: every language adapter and transport detector Code Colony
 // ships. Adding a language is one entry here plus its folder.
@@ -24,7 +25,8 @@ export function findAdapter(path: string): LanguageAdapter | undefined {
   return byExtension.get(extname(path))
 }
 
-// Changes when any adapter or detector changes, so cached facts are re-read.
-export const RULES_VERSION = [...LANGUAGE_ADAPTERS, ...TRANSPORT_DETECTORS]
+// Changes when any adapter, detector or the package.json reader changes, so
+// cached facts are re-read.
+export const RULES_VERSION = [...LANGUAGE_ADAPTERS, ...TRANSPORT_DETECTORS, PACKAGE_MANIFEST_READER]
   .map(({ id, version }) => `${id}@${version}`)
   .join(',')

@@ -41,6 +41,38 @@ export const typescriptSample: AdapterSample = {
       '}',
       '',
     ].join('\n'),
+    // Two packages of the repository, imported by name: one through its
+    // "main", one through a subpath of its "exports" whose "types" names an
+    // unindexed dist/ file.
+    'src/greeting.ts': [
+      "import { greet } from '@sample/greet'",
+      "import { upper } from '@sample/strings/case'",
+      '',
+      'export function welcome(name: string): string {',
+      '  return upper(greet(name))',
+      '}',
+      '',
+    ].join('\n'),
+    'packages/greet/package.json': JSON.stringify({
+      name: '@sample/greet',
+      main: './src/index.ts',
+    }),
+    'packages/greet/src/index.ts': [
+      'export function greet(name: string): string {',
+      "  return 'hi ' + name",
+      '}',
+      '',
+    ].join('\n'),
+    'packages/strings/package.json': JSON.stringify({
+      name: '@sample/strings',
+      exports: { './case': { types: './dist/case.d.ts', import: './src/case.ts' } },
+    }),
+    'packages/strings/src/case.ts': [
+      'export function upper(text: string): string {',
+      '  return text.toUpperCase()',
+      '}',
+      '',
+    ].join('\n'),
     'src/server.ts': [
       'export function handle(pathname: string): string {',
       "  if (pathname === '/api/points') return 'points'",
@@ -62,11 +94,15 @@ export const typescriptSample: AdapterSample = {
   imports: [
     { from: 'src/app.ts', to: 'src/math.ts' },
     { from: 'src/app.ts', to: 'src/types.ts', typeOnly: true },
+    { from: 'src/greeting.ts', to: 'packages/greet/src/index.ts' },
+    { from: 'src/greeting.ts', to: 'packages/strings/src/case.ts' },
   ],
   calls: [
     { from: 'src/app.ts#run', to: 'src/math.ts#add' },
     { from: 'src/app.ts#run', to: 'src/math.ts#Calc' },
     { from: 'src/math.ts#Calc.plus', to: 'src/math.ts#add' },
+    { from: 'src/greeting.ts#welcome', to: 'packages/greet/src/index.ts#greet' },
+    { from: 'src/greeting.ts#welcome', to: 'packages/strings/src/case.ts#upper' },
   ],
   // A member call only a language server can resolve.
   semanticCalls: [

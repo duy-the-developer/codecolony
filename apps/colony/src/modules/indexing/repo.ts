@@ -1,4 +1,5 @@
 import { basename } from 'node:path'
+import { isPackageManifest, PACKAGE_MANIFEST_READER } from '../language/package-manifest.ts'
 import { findAdapter } from '../language/registry.ts'
 import type { FileFacts } from '../world/facts.ts'
 import { type FactCache, factKey } from './fact-cache.ts'
@@ -135,6 +136,9 @@ export async function indexRepo(
   return { index: { name, root, commit, files }, stats }
 }
 
+// A package.json gets facts of its own, so it never shares them with a copy
+// of its bytes under another name.
 function keyOf(entry: TreeEntry): string {
+  if (isPackageManifest(entry.path)) return factKey(entry.sha, PACKAGE_MANIFEST_READER.id)
   return factKey(entry.sha, findAdapter(entry.path)?.id ?? 'text')
 }
