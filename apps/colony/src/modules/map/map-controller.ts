@@ -4,6 +4,7 @@ import type { WorldNode } from '../world/world-types.ts'
 import { Camera, type Viewport } from './camera.ts'
 import { ColonistLayer, keyOfHit, type MarkerHit } from './colonist-layer.ts'
 import { buildFocus, type Focus, NO_FOCUS } from './focus.ts'
+import { listenGestureZoom } from './gesture-zoom.ts'
 import { LaneLayer } from './lanes/lane-layer.ts'
 import { createLaneRouter } from './lanes/lane-router.ts'
 import { FILE_OPEN } from './lod.ts'
@@ -297,17 +298,25 @@ export function createMapController(
   // Input: wheel and pinch zoom at the cursor, drag pans, click selects (with
   // Cmd, or Ctrl off a Mac, it adds or removes), double-click flies in (and
   // opens a file), +/- and arrows work from the keyboard, Escape clears.
-  const onWheel = (event: WheelEvent) => {
-    event.preventDefault()
-    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? view.height : 1
-    // Trackpad pinches arrive as wheel events with ctrlKey set.
-    const speed = event.ctrlKey ? 0.01 : 0.0015
-    camera.zoomAt(event.offsetX, event.offsetY, Math.exp(-event.deltaY * unit * speed))
+  const zoomAtPointer = (x: number, y: number, factor: number) => {
+    camera.zoomAt(x, y, factor)
     // The blocks move under the pointer; the next move names the new one.
     showTooltip(undefined)
     hoverMarker(undefined)
     requestDraw()
   }
+  const onWheel = (event: WheelEvent) => {
+    event.preventDefault()
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? view.height : 1
+    // Trackpad pinches arrive as wheel events with ctrlKey set in Chrome and
+    // Firefox; WebKit sends gesture events instead (below).
+    const speed = event.ctrlKey ? 0.01 : 0.0015
+    zoomAtPointer(event.offsetX, event.offsetY, Math.exp(-event.deltaY * unit * speed))
+  }
+  const stopGestureZoom = listenGestureZoom(canvas, (clientX, clientY, factor) => {
+    const rect = canvas.getBoundingClientRect()
+    zoomAtPointer(clientX - rect.left, clientY - rect.top, factor)
+  })
 
   const pointers = new Map<number, { x: number; y: number }>()
   let dragDistance = 0
@@ -464,6 +473,7 @@ export function createMapController(
       resizer.disconnect()
       window.removeEventListener('keydown', onKeyDown)
       canvas.removeEventListener('wheel', onWheel)
+      stopGestureZoom()
       canvas.removeEventListener('pointerdown', onPointerDown)
       canvas.removeEventListener('pointermove', onPointerMove)
       canvas.removeEventListener('pointerup', onPointerUp)
