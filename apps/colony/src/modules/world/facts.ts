@@ -94,6 +94,20 @@ export interface FileFacts {
   imports: ImportFact[]
   calls: CallFact[]
   transports: TransportFact[]
+  // Set on a package.json that is valid JSON: what other packages of the
+  // repository import it by.
+  manifest?: PackageManifest
+}
+
+// The fields of a package.json that name the package and its entry points.
+// `exports` keeps its JSON shape (a string, an array or a nested object of
+// subpaths and conditions); `null` in it blocks a subpath.
+export interface PackageManifest {
+  name?: string
+  exports?: unknown
+  main?: string
+  module?: string
+  types?: string
 }
 
 export const EDGE_KINDS = ['import', 'call', 'http', 'queue', 'data'] as const

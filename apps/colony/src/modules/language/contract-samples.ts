@@ -9,6 +9,7 @@ import { typescriptSample } from './adapters/typescript/sample.ts'
 // relative; symbol references are `path#Container.name`.
 
 export interface AdapterSample {
+  // Source files, plus any package.json the imports resolve through.
   files: Record<string, string>
   symbols: {
     path: string

@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { Colony } from '../indexing/colony.ts'
 import { makeRepo, makeTempDir } from '../indexing/testing/git-fixture.ts'
 import { CONTRACT_SAMPLES } from './contract-samples.ts'
+import { isPackageManifest } from './package-manifest.ts'
 import { findAdapter, LANGUAGE_ADAPTERS } from './registry.ts'
 
 // Every language adapter must pass this suite on its own sample (see
@@ -36,7 +37,9 @@ describe.each(LANGUAGE_ADAPTERS.map((adapter) => [adapter.id, adapter] as const)
     if (!sample) return
 
     it('claims the files of its sample', () => {
-      for (const path of Object.keys(sample.files)) expect(findAdapter(path)?.id).toBe(id)
+      for (const path of Object.keys(sample.files)) {
+        if (!isPackageManifest(path)) expect(findAdapter(path)?.id).toBe(id)
+      }
     })
 
     it('reads declarations with kind, container, export, lines and branches', () => {

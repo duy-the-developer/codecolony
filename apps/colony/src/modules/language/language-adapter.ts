@@ -1,5 +1,5 @@
 import type { Node, Query, Tree } from 'web-tree-sitter'
-import type { SymbolKind, TransportFact } from '../world/facts.ts'
+import type { PackageManifest, SymbolKind, TransportFact } from '../world/facts.ts'
 
 // A language plugs into Code Colony through one LanguageAdapter. It has two
 // halves:
@@ -37,9 +37,23 @@ export interface LanguageAdapter {
   // @import.source and @import.member captures.
   importSpecifier?(source: string, member: string): string
   // Resolves an import specifier to a repository-relative file path, or
-  // undefined for packages outside the repository.
-  resolveImport(specifier: string, fromPath: string, files: ReadonlySet<string>): string | undefined
+  // undefined for packages outside the repository. `workspace` holds the
+  // repository's own packages by name, for languages that import them by
+  // name (a JavaScript monorepo); others may ignore it.
+  resolveImport(
+    specifier: string,
+    fromPath: string,
+    files: ReadonlySet<string>,
+    workspace?: ReadonlyMap<string, WorkspacePackage>,
+  ): string | undefined
   languageServer?: LanguageServerSpec
+}
+
+// A package of the repository: the folder holding its package.json and what
+// that manifest says.
+export interface WorkspacePackage {
+  dir: string
+  manifest: PackageManifest
 }
 
 // Tree-sitter queries with the capture names the core reads.
