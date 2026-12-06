@@ -46,7 +46,7 @@ export interface MapControllerOptions {
   // caller.
   onSelectColonist(id: string | undefined): void
   // The canvas over the map that colonist robots and pins are drawn on, so
-  // they can bob and pulse without redrawing the map.
+  // robots can bob and pulse without redrawing the map.
   markerCanvas?: HTMLCanvasElement
 }
 
@@ -69,6 +69,9 @@ export interface MapHandle {
 }
 
 export const ZOOM_STEP = 1.25
+// How often a bobbing or pulsing robot repaints, a second.
+export const ANIMATION_FPS = 15
+const TICK_MS = 1000 / ANIMATION_FPS
 const PAN_STEP = 80
 const CLICK_SLOP = 4
 // Symbols are fetched when a file is this big on screen, half way to where
@@ -85,7 +88,17 @@ export function createMapController(
   const markerCtx = options.markerCanvas?.getContext('2d') ?? undefined
   const colonists = new ColonistLayer()
   const stillness = window.matchMedia?.('(prefers-reduced-motion: reduce)')
+  // The next full marker draw, and the next animation tick: a timer, then
+  // the frame it asks for.
   let markerFrame: number | undefined
+  let tickTimer: ReturnType<typeof setTimeout> | undefined
+  let tickFrame: number | undefined
+  // When the next tick is due. Ticks keep to this beat rather than to when
+  // the last frame came, so waiting for a frame never slows them down.
+  let nextTick = 0
+  // Matches only while the screen keeps the pixel ratio the canvases were
+  // sized for; moving the window to another display changes it.
+  let resolution: MediaQueryList | undefined
   const camera = new Camera()
   let scene: Scene | undefined
   let drawn: Drawn[] = []
@@ -134,15 +147,60 @@ export function createMapController(
     })
   }
 
-  // Robots and pins redraw on their own canvas, every frame while one moves.
+  // Robots, pins and badges redraw on their own canvas when they change.
+  // While a robot bobs or pulses, only the boxes around the moving robots
+  // repaint, ANIMATION_FPS times a second; when nothing moves, nothing runs.
   function requestMarkerDraw(): void {
     if (!markerCtx || markerFrame !== undefined) return
+    cancelMarkerTick()
     markerFrame = requestAnimationFrame((now) => {
       markerFrame = undefined
-      const isStill = stillness?.matches ?? false
-      colonists.drawMarkers(markerCtx, view, now, isStill)
-      if (colonists.isAnimated && !isStill) requestMarkerDraw()
+      colonists.drawMarkers(markerCtx, view, now, stillness?.matches ?? false)
+      nextTick = performance.now() + TICK_MS
+      scheduleMarkerTick()
     })
+  }
+
+  function scheduleMarkerTick(): void {
+    if (!markerCtx || !colonists.isAnimated || document.hidden) return
+    if (markerFrame !== undefined || tickTimer !== undefined || tickFrame !== undefined) return
+    const wait = Math.max(0, nextTick - performance.now())
+    tickTimer = setTimeout(() => {
+      tickTimer = undefined
+      tickFrame = requestAnimationFrame((now) => {
+        tickFrame = undefined
+        nextTick += TICK_MS
+        // A whole beat behind, as after a hidden page: start the beat afresh.
+        if (nextTick <= performance.now()) nextTick = performance.now() + TICK_MS
+        colonists.drawTick(markerCtx, now)
+        scheduleMarkerTick()
+      })
+    }, wait)
+  }
+
+  function cancelMarkerTick(): void {
+    clearTimeout(tickTimer)
+    tickTimer = undefined
+    if (tickFrame !== undefined) cancelAnimationFrame(tickFrame)
+    tickFrame = undefined
+  }
+
+  // A hidden page runs no ticks; shown again, the robots move on.
+  const onVisibilityChange = () => {
+    if (document.hidden) cancelMarkerTick()
+    else scheduleMarkerTick()
+  }
+
+  // Resizes both canvases when the pixel ratio changes, which no resize of
+  // the element reports, and watches for the next change.
+  const onResolutionChange = () => {
+    watchResolution()
+    resize()
+  }
+  function watchResolution(): void {
+    resolution?.removeEventListener('change', onResolutionChange)
+    resolution = window.matchMedia?.(`(resolution: ${window.devicePixelRatio || 1}dppx)`)
+    resolution?.addEventListener('change', onResolutionChange)
   }
 
   // Loads the symbols of files about to open; the scene redraws when they come.
@@ -438,6 +496,10 @@ export function createMapController(
   canvas.addEventListener('pointerleave', onPointerLeave)
   canvas.addEventListener('dblclick', onDoubleClick)
   window.addEventListener('keydown', onKeyDown)
+  document.addEventListener('visibilitychange', onVisibilityChange)
+  // Reduced motion turned on or off: the robots stop or start moving.
+  stillness?.addEventListener?.('change', requestMarkerDraw)
+  watchResolution()
   const resizer = new ResizeObserver(resize)
   resizer.observe(canvas)
   resize()
@@ -469,6 +531,10 @@ export function createMapController(
     dispose() {
       if (frame !== undefined) cancelAnimationFrame(frame)
       if (markerFrame !== undefined) cancelAnimationFrame(markerFrame)
+      cancelMarkerTick()
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+      stillness?.removeEventListener?.('change', requestMarkerDraw)
+      resolution?.removeEventListener('change', onResolutionChange)
       unsubscribe?.()
       resizer.disconnect()
       window.removeEventListener('keydown', onKeyDown)
