@@ -111,6 +111,8 @@ function shared(one: PlacedColonist, two: PlacedColonist): PlacedColonist[] {
   return [a, b]
 }
 
+const VIEW = { width: 800, height: 600 }
+
 const OPEN = [drawn('r', 1, 1), drawn('m', 1, 1), drawn('m/a.ts', 1, 0), drawn('m/b.ts', 1, 0)]
 
 // Where a robot's chip is drawn over a file block spanning x0..x1 from y0
@@ -325,21 +327,115 @@ describe('ColonistLayer', () => {
     expect(widths).toEqual([1, 1, 1])
   })
 
-  it('moves while a robot works or a colonist waits, and is still when all idle', () => {
+  it('moves while a robot works or waits, and is still when all idle or motion is reduced', () => {
     const layer = new ColonistLayer()
-    const idle = placed('/one', 'O')
-    idle.colonist.status = 'idle'
+    const isAnimatedAs = (status: PlacedColonist['colonist']['status'], isStill = false) => {
+      const one = placed('/one', 'O')
+      one.colonist.status = status
+      layer.setColonists([one])
+      layer.drawChanges(ctx, scene, camera, OPEN)
+      layer.drawMarkers(ctx, VIEW, 0, isStill)
+      return layer.isAnimated
+    }
+    expect(isAnimatedAs('idle')).toBe(false)
+    expect(isAnimatedAs('blocked')).toBe(false)
+    expect(isAnimatedAs('working')).toBe(true)
+    expect(isAnimatedAs('waiting')).toBe(true)
+    expect(isAnimatedAs('waiting', true)).toBe(false)
+  })
+
+  it('ticks nothing at all while nothing moves', () => {
+    const layer = new ColonistLayer()
+    layer.showOwners = true
+    const idle = placed('/one', 'O', { files: ['a.ts', 'b.ts'] })
+    idle.colonist.status = 'blocked'
     layer.setColonists([idle])
     layer.drawChanges(ctx, scene, camera, OPEN)
-    expect(layer.isAnimated).toBe(false)
-    layer.setColonists([placed('/one', 'O')])
+    layer.drawMarkers(ctx, VIEW, 0, false)
+    const calls: Call[] = []
+    layer.drawTick(recordingContext(calls), 500)
+    expect(calls).toEqual([])
+  })
+
+  it('repaints only the box around a moving robot and the marks reaching into it', () => {
+    const layer = new ColonistLayer()
+    layer.showOwners = true
+    const waiting = placed('/one', 'O', { lastSaved: 'a.ts' })
+    waiting.colonist.status = 'waiting'
+    const idle = placed('/two', 'T', { files: ['b.ts'] })
+    idle.colonist.status = 'idle'
+    layer.setColonists([waiting, idle])
     layer.drawChanges(ctx, scene, camera, OPEN)
-    expect(layer.isAnimated).toBe(true)
-    const waiting = placed('/one', 'O')
+    layer.drawMarkers(ctx, VIEW, 0, false)
+    const calls: Call[] = []
+    layer.drawTick(recordingContext(calls), 800)
+    const clears = calls.filter(([name]) => name === 'clearRect')
+    expect(clears).toHaveLength(1)
+    // The chip over a.ts is 22px wide at x 40, on top of an 8px stem to y 31;
+    // the pulse ring grows 6px past it and the bob lifts it 2.5px.
+    const [, x, y, w, h] = clears[0] as [string, number, number, number, number]
+    const [chipX, chipY] = chipOver(20, 60, 30)
+    expect(x).toBeLessThanOrEqual(chipX - 11 - 7)
+    expect(x + w).toBeGreaterThanOrEqual(chipX + 11 + 7)
+    expect(y).toBeLessThanOrEqual(chipY - 11 - 2.5 - 7)
+    expect(y + h).toBeGreaterThanOrEqual(chipY + 11 + 7)
+    // Its own pin's stem passes through the box and is redrawn; the idle
+    // colonist's robot and pin over b.ts (100..140 across) are not.
+    const shapes = calls.filter(([name]) => name === 'roundRect' || name === 'moveTo')
+    expect(shapes.length).toBeGreaterThan(0)
+    expect(shapes.every(([, sx]) => (sx as number) < 90)).toBe(true)
+    expect(calls.filter(([name]) => name === 'fillText').map(([, text]) => text)).not.toContain('T')
+  })
+
+  it("redraws a lifted robot's stem where it passes the box of the robot moving below", () => {
+    const layer = new ColonistLayer()
+    const below = placed('/one', 'O', { lastSaved: 'a.ts' })
+    const above = placed('/two', 'T', { lastSaved: 'a.ts' })
+    above.colonist.status = 'idle'
+    layer.setColonists([below, above])
+    layer.drawChanges(ctx, scene, camera, OPEN)
+    layer.drawMarkers(ctx, VIEW, 0, false)
+    const calls: Call[] = []
+    layer.drawTick(recordingContext(calls), 350)
+    // One box, around the working robot below, and both stems through it.
+    const clears = calls.filter(([name]) => name === 'clearRect')
+    expect(clears).toHaveLength(1)
+    expect(calls.filter(([name]) => name === 'moveTo')).toHaveLength(2)
+    // The box holds the chip and the top of its stem, not the lifted
+    // robot's chip above it.
+    const [, , y] = clears[0] as [string, number, number]
+    const [, chipY] = chipOver(20, 60, 30)
+    expect(y).toBeGreaterThan(chipY - 32.5)
+  })
+
+  it("rings a waiting colonist's pins without moving them, so they add no box to repaint", () => {
+    const layer = new ColonistLayer()
+    layer.showOwners = true
+    const waiting = placed('/one', 'O', { files: ['a.ts', 'b.ts'], lastSaved: 'a.ts' })
     waiting.colonist.status = 'waiting'
     layer.setColonists([waiting])
     layer.drawChanges(ctx, scene, camera, OPEN)
-    expect(layer.isAnimated).toBe(true)
+    const draw = (now: number) => {
+      const calls: Call[] = []
+      layer.drawMarkers(recordingContext(calls), VIEW, now, false)
+      return calls
+    }
+    const [first, later] = [draw(0), draw(800)]
+    // Pins come first, before the robot: the same at any time.
+    const pinCalls = (calls: Call[]) =>
+      calls.slice(
+        0,
+        calls.findIndex(([n]) => n === 'translate'),
+      )
+    const { pins } = layer.pins
+    expect(pins).toHaveLength(2)
+    for (const { head } of pins) {
+      expect(first).toContainEqual(['roundRect', head.x - 1, head.y - 1, head.w + 2, head.h + 2, 9])
+    }
+    const ticks: Call[] = []
+    layer.drawTick(recordingContext(ticks), 800)
+    expect(ticks.filter(([name]) => name === 'clearRect')).toHaveLength(1)
+    expect(pinCalls(later).slice(0, 10)).toEqual(pinCalls(first).slice(0, 10))
   })
 
   it('forgets a picked colonist that is gone', () => {

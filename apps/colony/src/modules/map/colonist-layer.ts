@@ -36,12 +36,33 @@ import type { Drawn } from './render.ts'
 //
 // The Owners overlay puts a pin on every changed file in its colonist's
 // status colour with its initials (see colonist-pins.ts), and a
-// possible-conflict badge on a file two colonists change. Robots,
-// pins and badges are drawn on their own canvas over the map, so they can
-// bob and pulse without redrawing it.
+// possible-conflict badge on a file two colonists change; a waiting
+// colonist's pins carry a ring. Robots, pins and badges are drawn on their
+// own canvas over the map, so a working robot can bob and a waiting one pulse
+// without redrawing it. A full marker draw happens only when something
+// changes; between those, drawTick repaints just the boxes around the moving
+// robots.
 
 type ChangeKind = keyof typeof CHANGE_COLORS
 type ColonistStatus = PlacedColonist['colonist']['status']
+
+// One robot, pin, badge or hover label on the marker canvas, in paint order:
+// all it can paint over, the part that moves (a working or waiting robot's
+// chip, ring and bob), and how to draw it at a time.
+interface Mark {
+  box: Rect
+  moves?: Rect
+  draw(ctx: CanvasRenderingContext2D, now: number): void
+}
+
+// What an animation tick repaints: the moving boxes, snapped out to whole
+// device pixels, and every mark reaching into them, in paint order.
+interface TickPlan {
+  regions: Rect[]
+  marks: Mark[]
+}
+
+const NO_TICKS: TickPlan = { regions: [], marks: [] }
 
 // A colonist's robot on screen.
 export interface Robot {
@@ -81,6 +102,16 @@ const BOB_MS = 1400
 const OTHER_ROBOTS_ALPHA = 0.5
 
 const PULSE_MS = 1600
+// How far a waiting robot's pulse ring grows past its chip, and how thick.
+const PULSE_GROW_PX = 6
+const PULSE_LINE_PX = 2
+// Room around a robot's chip for its pulse ring and the selected ring.
+const ROBOT_PAD_PX = PULSE_GROW_PX + PULSE_LINE_PX
+// Room around a pin's head for its waiting and selected rings.
+const PIN_PAD_PX = 4
+// The ring around a waiting colonist's pin heads: outside the head's edge,
+// filling the gap between pins in a row.
+const PIN_RING_PX = 2
 const IDLE_ALPHA = 0.55
 // With a colonist picked, the others' outlines and pins step back to this.
 const OTHERS_ALPHA = 0.35
@@ -95,8 +126,13 @@ const DASHES: Record<ChangeKind, readonly number[]> = {
 // whose block is fainter outlines the closed folder around it instead.
 const SHOWN_ALPHA = 0.5
 const HATCH_PX = 6
+// A solid line, shared so drawing never makes a new empty array.
+const NO_DASH: number[] = []
 const MONO = 'ui-monospace, SFMono-Regular, Menlo, monospace'
 const FONT = 'system-ui, -apple-system, Segoe UI, sans-serif'
+const PIN_FONT = `700 9px ${FONT}`
+const BADGE_FONT = `800 10px ${FONT}`
+const LABEL_FONT_CSS = `11px ${MONO}`
 
 export class ColonistLayer {
   selected: string | undefined
@@ -111,6 +147,7 @@ export class ColonistLayer {
   private readonly labels = new Map<string, string>()
   private readonly counts = new Map<string, number>()
   private readonly glyphs = new Map<string, Path2D[]>()
+  private tick: TickPlan = NO_TICKS
 
   setColonists(colonists: readonly PlacedColonist[]): void {
     this.colonists = colonists
@@ -137,13 +174,10 @@ export class ColonistLayer {
     return this.layout
   }
 
-  // True while something on screen moves: a working robot bobs, a waiting
-  // one and its pins pulse.
+  // True while something on screen moves, as of the last full marker draw:
+  // a working robot bobs, a waiting one pulses. Pins never move.
   get isAnimated(): boolean {
-    return (
-      this.robots.some((robot) => robot.status === 'working' || robot.status === 'waiting') ||
-      this.layout.pins.some((pin) => pin.status === 'waiting')
-    )
+    return this.tick.regions.length > 0
   }
 
   // Draws the colonists' diffs over the map's blocks (every colonist's with
@@ -242,7 +276,7 @@ export class ColonistLayer {
       }
     }
     ctx.globalAlpha = 1
-    ctx.setLineDash([])
+    ctx.setLineDash(NO_DASH)
     const view = { width: ctx.canvas.clientWidth, height: ctx.canvas.clientHeight }
     this.layout = this.showOwners
       ? layoutPins(this.colonists, scene, camera, view, drawn, {
@@ -306,9 +340,49 @@ export class ColonistLayer {
   }
 
   // Draws the pins, badges and robots on their own canvas, the picked
-  // colonist's on top; now drives the bob and pulse.
+  // colonist's on top; now drives the bob and pulse, which stop when still.
+  // Works out what later ticks repaint.
   drawMarkers(ctx: CanvasRenderingContext2D, view: Viewport, now: number, isStill: boolean): void {
     ctx.clearRect(0, 0, view.width, view.height)
+    // Device pixels per CSS pixel, read once: the transform is a new object
+    // on every read.
+    const ratio = ctx.getTransform().a || 1
+    const marks = this.listMarks(ctx, view, ratio, isStill)
+    for (const mark of marks) mark.draw(ctx, now)
+    ctx.globalAlpha = 1
+    const screen = { x: 0, y: 0, w: view.width, h: view.height }
+    const regions = marks.flatMap((mark) =>
+      mark.moves && overlaps(mark.moves, screen) ? [snapOut(mark.moves, ratio)] : [],
+    )
+    this.tick =
+      regions.length === 0
+        ? NO_TICKS
+        : { regions, marks: marks.filter((mark) => regions.some((r) => overlaps(r, mark.box))) }
+  }
+
+  // Repaints only the boxes that move, as the last full draw left them.
+  drawTick(ctx: CanvasRenderingContext2D, now: number): void {
+    const { regions, marks } = this.tick
+    if (regions.length === 0) return
+    ctx.save()
+    ctx.beginPath()
+    for (const r of regions) {
+      ctx.clearRect(r.x, r.y, r.w, r.h)
+      ctx.rect(r.x, r.y, r.w, r.h)
+    }
+    ctx.clip()
+    for (const mark of marks) mark.draw(ctx, now)
+    ctx.restore()
+  }
+
+  // Every robot, pin and badge, and the hover label, in paint order.
+  private listMarks(
+    ctx: CanvasRenderingContext2D,
+    view: Viewport,
+    ratio: number,
+    isStill: boolean,
+  ): Mark[] {
+    const marks: Mark[] = []
     const { pins, badges } = this.layout
     const ordered = [...pins].sort(
       (a, b) => Number(a.colonistId === this.selected) - Number(b.colonistId === this.selected),
@@ -317,12 +391,18 @@ export class ColonistLayer {
       const isSelected = pin.colonistId === this.selected
       const alpha =
         (pin.status === 'idle' ? IDLE_ALPHA : 1) * (this.selected && !isSelected ? OTHERS_ALPHA : 1)
-      const pulse = pin.status === 'waiting' && !isStill ? (now % PULSE_MS) / PULSE_MS : undefined
-      drawPin(ctx, pin, alpha, isSelected, pulse)
+      marks.push({
+        box: pinBounds(pin),
+        draw: (ctx) => drawPin(ctx, pin, alpha, isSelected, ratio),
+      })
     }
     for (const badge of badges) {
       const isDimmed = this.selected !== undefined && !badge.colonistIds.includes(this.selected)
-      drawConflictBadge(ctx, badge, isDimmed ? OTHERS_ALPHA : 1)
+      const r = BADGE_RADIUS_PX + 1
+      marks.push({
+        box: { x: badge.x - r, y: badge.y - r, w: 2 * r, h: 2 * r },
+        draw: (ctx) => drawConflictBadge(ctx, badge, isDimmed ? OTHERS_ALPHA : 1),
+      })
     }
     // Lifted robots first, so their stems pass behind the chips below.
     const robots = [...this.robots].sort(
@@ -335,12 +415,23 @@ export class ColonistLayer {
       const alpha =
         (robot.status === 'idle' ? IDLE_ALPHA : 1) *
         (this.selected && !isSelected ? OTHER_ROBOTS_ALPHA : 1)
-      this.drawRobot(ctx, robot, alpha, isSelected, now, isStill)
+      const isMoving = !isStill && (robot.status === 'working' || robot.status === 'waiting')
+      marks.push({
+        box: robotBounds(robot),
+        ...(isMoving ? { moves: robotMotion(robot) } : {}),
+        draw: (ctx, now) => this.drawRobot(ctx, robot, alpha, isSelected, now, isStill, ratio),
+      })
     }
-    ctx.globalAlpha = 1
     // Only while hovered: a selected robot keeps its ring, and its label would
     // hide the map around where it works (the Inspector says the same).
-    if (this.hovered) drawHoverLabel(ctx, this.hovered, view, this.labels, this.counts)
+    if (this.hovered) {
+      const label = buildHoverLabel(ctx, this.hovered, view, this.labels, this.counts)
+      marks.push({
+        box: { x: label.x - 1, y: label.y - 1, w: label.w + 2, h: label.h + 2 },
+        draw: (ctx) => drawHoverLabel(ctx, label),
+      })
+    }
+    return marks
   }
 
   private drawRobot(
@@ -350,6 +441,7 @@ export class ColonistLayer {
     isSelected: boolean,
     now: number,
     isStill: boolean,
+    ratio: number,
   ): void {
     const color = COLONIST_COLORS[robot.status]
     const bob =
@@ -358,26 +450,27 @@ export class ColonistLayer {
         : 0
     const { x, y } = chipCentre(robot)
     const cy = y + bob
-    ctx.setLineDash([])
+    ctx.setLineDash(NO_DASH)
     if (robot.status === 'waiting' && !isStill) {
       const phase = (now % PULSE_MS) / PULSE_MS
+      const grow = PULSE_GROW_PX * phase
       ctx.globalAlpha = alpha * (1 - phase)
       ctx.strokeStyle = color
-      ctx.lineWidth = 2
+      ctx.lineWidth = PULSE_LINE_PX
       roundRect(
         ctx,
-        x - CHIP_PX / 2 - 6 * phase,
-        cy - CHIP_PX / 2 - 6 * phase,
-        CHIP_PX + 12 * phase,
-        CHIP_PX + 12 * phase,
-        6 + 3 * phase,
+        x - CHIP_PX / 2 - grow,
+        cy - CHIP_PX / 2 - grow,
+        CHIP_PX + 2 * grow,
+        CHIP_PX + 2 * grow,
+        6 + grow / 2,
       )
       ctx.stroke()
     }
     ctx.globalAlpha = alpha
     // The stem, then the chip over it. The stem stays on the block while
     // the chip bobs.
-    drawStem(ctx, x, cy + CHIP_PX / 2, robot.tipY, color)
+    drawStem(ctx, ratio, x, cy + CHIP_PX / 2, robot.tipY, color)
     ctx.fillStyle = COLONIST_CHIP
     ctx.strokeStyle = color
     ctx.lineWidth = 1.25
@@ -396,16 +489,16 @@ export class ColonistLayer {
       paths = GLYPH_PATHS[name].map((d) => new Path2D(d))
       this.glyphs.set(name, paths)
     }
-    const scale = ICON_PX / 24
-    const base = ctx.getTransform()
-    ctx.translate(x - ICON_PX / 2, cy - ICON_PX / 2)
-    ctx.scale(scale, scale)
+    // The marker canvas is scaled by ratio and nothing else, so the glyph's
+    // transform is set outright and set back, without reading it first.
+    const scale = (ratio * ICON_PX) / 24
+    ctx.setTransform(scale, 0, 0, scale, ratio * (x - ICON_PX / 2), ratio * (cy - ICON_PX / 2))
     ctx.strokeStyle = color
     ctx.lineWidth = 2.25
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
     for (const path of paths) ctx.stroke(path)
-    ctx.setTransform(base)
+    ctx.setTransform(ratio, 0, 0, ratio, 0, 0)
     ctx.lineCap = 'butt'
     ctx.lineJoin = 'miter'
   }
@@ -454,6 +547,45 @@ function robotBox(robot: Robot): Rect {
   }
 }
 
+// All a robot can paint: its pulse ring and selected ring, its chip at any
+// point of its bob, and its stem down to its block.
+function robotBounds(robot: Robot): Rect {
+  const motion = robotMotion(robot)
+  return { ...motion, h: Math.max(motion.y + motion.h, robot.tipY + 1) - motion.y }
+}
+
+// The part of a working or waiting robot that changes over time: its chip
+// through the bob, with its pulse ring, and the top of its stem.
+function robotMotion(robot: Robot): Rect {
+  const { x, y } = chipCentre(robot)
+  return {
+    x: x - CHIP_PX / 2 - ROBOT_PAD_PX,
+    y: y - CHIP_PX / 2 - BOB_PX - ROBOT_PAD_PX,
+    w: CHIP_PX + 2 * ROBOT_PAD_PX,
+    h: CHIP_PX + BOB_PX + 2 * ROBOT_PAD_PX,
+  }
+}
+
+// All a pin can paint: its head with its rings, and its stem down to its block.
+function pinBounds(pin: Pin): Rect {
+  const { head } = pin
+  const x0 = Math.min(head.x, pin.tipX) - PIN_PAD_PX
+  const x1 = Math.max(head.x + head.w, pin.tipX) + PIN_PAD_PX
+  const y0 = head.y - PIN_PAD_PX
+  const y1 = Math.max(head.y + head.h + PIN_PAD_PX, pin.tipY + 1)
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+// A box grown out to whole device pixels, one more on each side, so a tick's
+// clear and clip leave no anti-aliased trail at its edges.
+function snapOut({ x, y, w, h }: Rect, ratio: number): Rect {
+  const x0 = (Math.floor(x * ratio) - 1) / ratio
+  const y0 = (Math.floor(y * ratio) - 1) / ratio
+  const x1 = (Math.ceil((x + w) * ratio) + 1) / ratio
+  const y1 = (Math.ceil((y + h) * ratio) + 1) / ratio
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
 // Lifts each robot that would cover one placed before it, a chip's height at
 // a time, so it stands above on a longer stem. Its stem stays on its own
 // block; robots on blocks far enough apart stay side by side.
@@ -478,16 +610,16 @@ const STEM_PX = 1
 // A thin straight line from a chip down to its block, in the chip's colour.
 function drawStem(
   ctx: CanvasRenderingContext2D,
+  ratio: number,
   x: number,
   fromY: number,
   toY: number,
   color: string,
 ): void {
-  const ratio = ctx.getTransform().a || 1
   const width = STEM_PX / ratio
   // On the device pixel grid: a 1px line centred on a pixel's middle.
   const sx = (Math.floor(x * ratio) + 0.5) / ratio
-  ctx.setLineDash([])
+  ctx.setLineDash(NO_DASH)
   ctx.strokeStyle = color
   ctx.lineWidth = width
   ctx.beginPath()
@@ -497,34 +629,28 @@ function drawStem(
 }
 
 // A rounded tag with the colonist's initials, on a thin stem down to the
-// block's corner.
+// block's corner; a waiting colonist's has a ring around it, standing still.
+// ratio: device pixels per CSS pixel, as the canvas is scaled.
 function drawPin(
   ctx: CanvasRenderingContext2D,
   pin: Pin,
   alpha: number,
   isSelected: boolean,
-  pulse: number | undefined,
+  ratio: number,
 ): void {
   const color = COLONIST_COLORS[pin.status]
   const { head } = pin
   const r = head.h / 2
-  ctx.setLineDash([])
-  if (pulse !== undefined) {
-    ctx.globalAlpha = alpha * (1 - pulse)
+  ctx.setLineDash(NO_DASH)
+  ctx.globalAlpha = alpha
+  if (pin.status === 'waiting') {
+    const out = PIN_RING_PX / 2
     ctx.strokeStyle = color
-    ctx.lineWidth = 2
-    roundRect(
-      ctx,
-      head.x - 4 * pulse,
-      head.y - 4 * pulse,
-      head.w + 8 * pulse,
-      head.h + 8 * pulse,
-      r,
-    )
+    ctx.lineWidth = PIN_RING_PX
+    roundRect(ctx, head.x - out, head.y - out, head.w + 2 * out, head.h + 2 * out, r + out)
     ctx.stroke()
   }
-  ctx.globalAlpha = alpha
-  drawStem(ctx, pin.tipX, head.y + head.h, pin.tipY, color)
+  drawStem(ctx, ratio, pin.tipX, head.y + head.h, pin.tipY, color)
   ctx.fillStyle = color
   ctx.strokeStyle = COLONIST_CHIP
   ctx.lineWidth = 1
@@ -537,7 +663,7 @@ function drawPin(
     roundRect(ctx, head.x - 2, head.y - 2, head.w + 4, head.h + 4, r + 2)
     ctx.stroke()
   }
-  ctx.font = `700 9px ${FONT}`
+  ctx.font = PIN_FONT
   ctx.fillStyle = COLONIST_CHIP
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
@@ -547,7 +673,7 @@ function drawPin(
 // The possible-conflict badge: an exclamation mark in a circle.
 function drawConflictBadge(ctx: CanvasRenderingContext2D, badge: ConflictBadge, alpha: number) {
   ctx.globalAlpha = alpha
-  ctx.setLineDash([])
+  ctx.setLineDash(NO_DASH)
   ctx.fillStyle = CONFLICT_COLOR
   ctx.strokeStyle = COLONIST_CHIP
   ctx.lineWidth = 1.5
@@ -555,7 +681,7 @@ function drawConflictBadge(ctx: CanvasRenderingContext2D, badge: ConflictBadge, 
   ctx.arc(badge.x, badge.y, BADGE_RADIUS_PX, 0, 2 * Math.PI)
   ctx.fill()
   ctx.stroke()
-  ctx.font = `800 10px ${FONT}`
+  ctx.font = BADGE_FONT
   ctx.fillStyle = COLONIST_CHIP
   ctx.textAlign = 'center'
   ctx.textBaseline = 'middle'
@@ -585,7 +711,7 @@ function strokeDiff(
   const w = rect.w - 2 * inset
   const h = rect.h - 2 * inset
   if (w < 1 || h < 1) return
-  ctx.setLineDash([])
+  ctx.setLineDash(NO_DASH)
   ctx.strokeStyle = CHANGE_CASING
   ctx.lineWidth = width + 1.5
   ctx.strokeRect(rect.x + inset, rect.y + inset, w, h)
@@ -613,7 +739,7 @@ function drawFileChange(
     ctx.globalAlpha = alpha * 0.45
     ctx.strokeStyle = CHANGE_COLORS.removed
     ctx.lineWidth = 1
-    ctx.setLineDash([])
+    ctx.setLineDash(NO_DASH)
     ctx.beginPath()
     for (let d = -rect.h; d < rect.w; d += HATCH_PX) {
       ctx.moveTo(rect.x + d, rect.y + rect.h)
@@ -675,14 +801,20 @@ function drawNewFolder(
   ctx.fillText(`${name}/ new`, snapped.x + size * 0.6, snapped.y + headerPx / 2, snapped.w - size)
 }
 
-// What the hovered pin or badge stands for, next to it.
-function drawHoverLabel(
+// What the hovered robot, pin or badge stands for, in a box next to it.
+interface HoverLabel extends Rect {
+  color: string
+  lines: string[]
+}
+
+// Words and place of the hover label; measures its text on ctx.
+function buildHoverLabel(
   ctx: CanvasRenderingContext2D,
   hit: MarkerHit,
   view: Viewport,
   labels: ReadonlyMap<string, string>,
   counts: ReadonlyMap<string, number>,
-): void {
+): HoverLabel {
   let color: string
   let lines: string[]
   let anchor: Rect
@@ -724,7 +856,7 @@ function drawHoverLabel(
       h: 2 * BADGE_RADIUS_PX,
     }
   }
-  ctx.font = `11px ${MONO}`
+  ctx.font = LABEL_FONT_CSS
   const w = Math.min(
     Math.max(...lines.map((line) => ctx.measureText(line).width)) + 16,
     view.width - 8,
@@ -733,8 +865,14 @@ function drawHoverLabel(
   let x = anchor.x + anchor.w + 8
   if (x + w > view.width - 4) x = Math.max(4, anchor.x - 8 - w)
   const y = Math.min(Math.max(4, anchor.y + anchor.h / 2 - h / 2), view.height - h - 4)
+  return { x, y, w, h, color, lines }
+}
+
+function drawHoverLabel(ctx: CanvasRenderingContext2D, label: HoverLabel): void {
+  const { x, y, w, h, color, lines } = label
+  ctx.font = LABEL_FONT_CSS
   ctx.globalAlpha = 1
-  ctx.setLineDash([])
+  ctx.setLineDash(NO_DASH)
   ctx.fillStyle = COLONIST_CHIP
   ctx.strokeStyle = color
   ctx.lineWidth = 1
