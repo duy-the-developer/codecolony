@@ -46,7 +46,7 @@ export interface MapControllerOptions {
   // caller.
   onSelectColonist(id: string | undefined): void
   // The canvas over the map that colonist robots and pins are drawn on, so
-  // they can bob and pulse without redrawing the map.
+  // robots can bob and pulse without redrawing the map.
   markerCanvas?: HTMLCanvasElement
 }
 
